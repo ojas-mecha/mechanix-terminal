@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -56,8 +57,10 @@ class MockRustLibApi implements RustLibApi {
   @override
   Stream<int> crateApiSimpleCreateTerminalStream() => streamController.stream;
 
+  String? cwdValue = '/home/test';
+
   @override
-  String? crateApiSimpleGetTerminalCwd({required int id}) => '/home/test';
+  String? crateApiSimpleGetTerminalCwd({required int id}) => cwdValue;
 
   @override
   TerminalUpdate? crateApiSimpleGetTerminalUpdate({required int id, required bool forceFull}) =>
@@ -1235,7 +1238,13 @@ void main() {
   });
 
   group('Tab titles', () {
+    // Shells start in the home folder, so a new tab first shows "~/Work".
+    final home = Platform.environment['HOME'] ?? '/home/test';
+    const folder = '~/Work';
+
     Future<void> pumpTabs(WidgetTester tester) async {
+      mockApi.cwdValue = '$home/Work';
+      addTearDown(() => mockApi.cwdValue = '/home/test');
       mockApi.clearRecords();
       mockApi.updates.clear();
       mockApi.titles.clear();
@@ -1277,10 +1286,28 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    testWidgets('a new tab is called Terminal until a title is set', (tester) async {
+    test('folder labels show the home folder as ~', () {
+      expect(folderTitle('/home/ojas', '/home/ojas'), '~');
+      expect(folderTitle('/home/ojas/Work/app', '/home/ojas'), '~/Work/app');
+      expect(folderTitle('/home/ojas/Work', '/home/ojas/'), '~/Work');
+      expect(folderTitle('/home/ojasx', '/home/ojas'), '/home/ojasx');
+      expect(folderTitle('/etc', '/home/ojas'), '/etc');
+      expect(folderTitle('/etc', null), '/etc');
+      expect(folderTitle(null, '/home/ojas'), '');
+    });
+
+    testWidgets('a new tab shows its folder until a title is set', (tester) async {
       await pumpTabs(tester);
-      expect(label(tester, tabIds(tester).single), 'Terminal');
+      expect(label(tester, tabIds(tester).single), folder);
       expect(find.textContaining('Tab 1'), findsNothing);
+    });
+
+    testWidgets('a tab whose folder is unknown is called Terminal', (tester) async {
+      await pumpTabs(tester);
+      mockApi.cwdValue = null;
+      await addTab(tester);
+
+      expect(label(tester, tabIds(tester).last), 'Terminal');
     });
 
     testWidgets('a title from the shell names only its own tab', (tester) async {
@@ -1290,7 +1317,7 @@ void main() {
 
       await setTitle(tester, second, 'ojas@mecha: ~/Work');
       expect(label(tester, second), 'ojas@mecha: ~/Work');
-      expect(label(tester, first), 'Terminal');
+      expect(label(tester, first), folder);
     });
 
     testWidgets('a background tab picks up its new title', (tester) async {
@@ -1303,14 +1330,16 @@ void main() {
       expect(label(tester, first), 'vim notes.txt');
     });
 
-    testWidgets('an empty title goes back to Terminal', (tester) async {
+    testWidgets('an empty title goes back to the current folder', (tester) async {
       await pumpTabs(tester);
       final id = tabIds(tester).single;
       await setTitle(tester, id, 'htop');
       expect(label(tester, id), 'htop');
 
+      // The shell moved on meanwhile; the label follows the folder it is in now.
+      mockApi.cwdValue = '$home/Work/app';
       await setTitle(tester, id, '');
-      expect(label(tester, id), 'Terminal');
+      expect(label(tester, id), '~/Work/app');
     });
 
     testWidgets('an event without a title change keeps the title', (tester) async {
@@ -1345,7 +1374,7 @@ void main() {
       await setTitle(tester, second, 'gone');
 
       expect(tabIds(tester), [first]);
-      expect(label(tester, first), 'Terminal');
+      expect(label(tester, first), folder);
       expect(tester.takeException(), isNull);
     });
   });

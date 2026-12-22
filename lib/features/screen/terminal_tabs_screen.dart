@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -8,6 +9,18 @@ import 'package:mechanix_terminal/features/data/settings.dart';
 import 'package:mechanix_terminal/features/screen/settings_screen.dart';
 import 'package:mechanix_terminal/features/widgets/terminal_view.dart';
 import 'package:mechanix_terminal/src/rust/api/simple.dart';
+
+@visibleForTesting
+String folderTitle(String? cwd, String? home) {
+  if (cwd == null || cwd.isEmpty) return '';
+  if (home == null || home.isEmpty) return cwd;
+  final homeDir = home.length > 1 && home.endsWith('/')
+      ? home.substring(0, home.length - 1)
+      : home;
+  if (cwd == homeDir) return '~';
+  if (cwd.startsWith('$homeDir/')) return '~${cwd.substring(homeDir.length)}';
+  return cwd;
+}
 
 class TerminalTabs extends StatefulWidget {
   final AppSettings settings;
@@ -71,13 +84,20 @@ class _TerminalTabsState extends State<TerminalTabs>
     super.dispose();
   }
 
-  /// Picks up a new title for [id]; only that tab's label rebuilds.
+  /// Picks up a new title for [id]; only that tab's label rebuilds. A
   void _onTerminalEvent(int id) {
     final title = _titles[id];
     if (title == null) return;
     final newTitle = takeTerminalTitle(id: id);
-    if (newTitle != null) title.value = newTitle;
+    if (newTitle != null) {
+      title.value = newTitle.isEmpty ? _folderTitle(id) : newTitle;
+    }
   }
+
+  /// The shell's current folder as a label, shown until it sets a title:
+  /// the title only exists once the shell has started and sent it.
+  String _folderTitle(int id) =>
+      folderTitle(getTerminalCwd(id: id), Platform.environment['HOME']);
 
   /// The settings the terminals use: the saved ones, or a zoomed copy.
   AppSettings get _viewSettings => _zoomedSettings ?? widget.settings;
@@ -149,7 +169,7 @@ class _TerminalTabsState extends State<TerminalTabs>
       final id = addTerminal(rows: 24, cols: 80);
       if (id != 0) {
         _terminalIds.add(id);
-        _titles[id] = ValueNotifier('');
+        _titles[id] = ValueNotifier(_folderTitle(id));
 
         _tabController?.dispose();
         _tabController = TabController(
