@@ -159,6 +159,12 @@ class MockRustLibApi implements RustLibApi {
 
   @override
   void crateApiSimpleSetActiveTerminal({required int id}) {}
+
+  /// Title changes waiting to be read, as Rust holds them until Flutter asks.
+  final Map<int, String> titles = {};
+
+  @override
+  String? crateApiSimpleTakeTerminalTitle({required int id}) => titles.remove(id);
 }
 
 void main() {
@@ -439,14 +445,15 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Tab 1'), findsOneWidget);
+      // Tabs are found by their key ('tab_<id>'); labels show titles now.
+      expect(find.byKey(const ValueKey('tab_1')), findsOneWidget);
 
       // Add a second tab
       await tester.tap(find.byIcon(Icons.add));
       await tester.pumpAndSettle();
 
-      expect(find.text('Tab 1'), findsOneWidget);
-      expect(find.text('Tab 2'), findsOneWidget);
+      expect(find.byKey(const ValueKey('tab_1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tab_2')), findsOneWidget);
 
       // Now close Tab 2 via shell exit simulation
       mockApi.updates[2] = _fullUpdate(
@@ -459,8 +466,8 @@ void main() {
       mockApi.streamController.add(2);
       await tester.pumpAndSettle();
 
-      expect(find.text('Tab 1'), findsOneWidget);
-      expect(find.text('Tab 2'), findsNothing);
+      expect(find.byKey(const ValueKey('tab_1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tab_2')), findsNothing);
     });
 
     testWidgets('Inactive TerminalView does not update frame until tab becomes active', (
@@ -1224,6 +1231,122 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(mockApi.pastes, ['echo hi']);
+    });
+  });
+
+  group('Tab titles', () {
+    Future<void> pumpTabs(WidgetTester tester) async {
+      mockApi.clearRecords();
+      mockApi.updates.clear();
+      mockApi.titles.clear();
+      mockApi.currentUpdate = _fullUpdate(rows: 10, cols: 20, line: (i) => 'Line $i'.padRight(20));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: TerminalTabs(
+            settings: AppSettings(fontSize: 14.0, fontFamily: 'monospace'),
+            onSettingsChanged: (_) {},
+            terminalStream: mockApi.streamController.stream,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    TabBar tabBar(WidgetTester tester) => tester.widget<TabBar>(find.byType(TabBar));
+
+    /// Terminal ids in tab order, read from the tab keys ('tab_<id>').
+    List<int> tabIds(WidgetTester tester) => tabBar(tester)
+        .tabs
+        .map((t) => int.parse((t.key! as ValueKey<String>).value.substring(4)))
+        .toList();
+
+    String label(WidgetTester tester, int id) => tester
+        .widget<Text>(find.descendant(of: find.byKey(ValueKey('tab_$id')), matching: find.byType(Text)))
+        .data!;
+
+    /// Rust reports a new title for [id] on the next stream event.
+    Future<void> setTitle(WidgetTester tester, int id, String title) async {
+      mockApi.titles[id] = title;
+      mockApi.streamController.add(id);
+      // Broadcast events arrive in a microtask after the first frame.
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> addTab(WidgetTester tester) async {
+      await tester.tap(find.byTooltip('Add Tab'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('a new tab is called Terminal until a title is set', (tester) async {
+      await pumpTabs(tester);
+      expect(label(tester, tabIds(tester).single), 'Terminal');
+      expect(find.textContaining('Tab 1'), findsNothing);
+    });
+
+    testWidgets('a title from the shell names only its own tab', (tester) async {
+      await pumpTabs(tester);
+      await addTab(tester);
+      final [first, second] = tabIds(tester);
+
+      await setTitle(tester, second, 'ojas@mecha: ~/Work');
+      expect(label(tester, second), 'ojas@mecha: ~/Work');
+      expect(label(tester, first), 'Terminal');
+    });
+
+    testWidgets('a background tab picks up its new title', (tester) async {
+      await pumpTabs(tester);
+      final first = tabIds(tester).single;
+      await addTab(tester);
+      expect(tabBar(tester).controller!.index, 1);
+
+      await setTitle(tester, first, 'vim notes.txt');
+      expect(label(tester, first), 'vim notes.txt');
+    });
+
+    testWidgets('an empty title goes back to Terminal', (tester) async {
+      await pumpTabs(tester);
+      final id = tabIds(tester).single;
+      await setTitle(tester, id, 'htop');
+      expect(label(tester, id), 'htop');
+
+      await setTitle(tester, id, '');
+      expect(label(tester, id), 'Terminal');
+    });
+
+    testWidgets('an event without a title change keeps the title', (tester) async {
+      await pumpTabs(tester);
+      final id = tabIds(tester).single;
+      await setTitle(tester, id, '~/Work');
+
+      mockApi.streamController.add(id);
+      await tester.pumpAndSettle();
+      expect(label(tester, id), '~/Work');
+    });
+
+    testWidgets('a long title stays on one line and ends in an ellipsis', (tester) async {
+      await pumpTabs(tester);
+      final id = tabIds(tester).single;
+      await setTitle(tester, id, 'ojas@mecha: ${'/very/long/path' * 10}');
+
+      final text = find.descendant(of: find.byKey(ValueKey('tab_$id')), matching: find.byType(Text));
+      final widget = tester.widget<Text>(text);
+      expect(widget.maxLines, 1);
+      expect(widget.overflow, TextOverflow.ellipsis);
+      expect(tester.getSize(text).width, lessThanOrEqualTo(180));
+    });
+
+    testWidgets('a title for a closed tab is ignored', (tester) async {
+      await pumpTabs(tester);
+      await addTab(tester);
+      final [first, second] = tabIds(tester);
+
+      await tester.tap(find.descendant(of: find.byKey(ValueKey('tab_$second')), matching: find.byTooltip('Close Tab')));
+      await tester.pumpAndSettle();
+      await setTitle(tester, second, 'gone');
+
+      expect(tabIds(tester), [first]);
+      expect(label(tester, first), 'Terminal');
+      expect(tester.takeException(), isNull);
     });
   });
 

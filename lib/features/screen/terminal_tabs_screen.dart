@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mechanix_terminal/core/utils/constants.dart';
@@ -27,6 +30,10 @@ class _TerminalTabsState extends State<TerminalTabs>
   final List<int> _terminalIds = [];
   TabController? _tabController;
 
+  // Each tab's title as set by its shell or program; empty until one is set.
+  final Map<int, ValueNotifier<String>> _titles = {};
+  StreamSubscription<int>? _titleSubscription;
+
   static const double _minFontSize = 8;
   static const double _maxFontSize = 32;
   double? _zoomedFontSize;
@@ -35,12 +42,17 @@ class _TerminalTabsState extends State<TerminalTabs>
   @override
   void initState() {
     super.initState();
+    _titleSubscription = widget.terminalStream?.listen(_onTerminalEvent);
     _addTab();
   }
 
   @override
   void didUpdateWidget(TerminalTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.terminalStream != widget.terminalStream) {
+      _titleSubscription?.cancel();
+      _titleSubscription = widget.terminalStream?.listen(_onTerminalEvent);
+    }
     // A new font size from Settings replaces the zoom; other changes keep it.
     if (oldWidget.settings != widget.settings) {
       final sizeChanged =
@@ -51,8 +63,20 @@ class _TerminalTabsState extends State<TerminalTabs>
 
   @override
   void dispose() {
+    _titleSubscription?.cancel();
+    for (final title in _titles.values) {
+      title.dispose();
+    }
     _tabController?.dispose();
     super.dispose();
+  }
+
+  /// Picks up a new title for [id]; only that tab's label rebuilds.
+  void _onTerminalEvent(int id) {
+    final title = _titles[id];
+    if (title == null) return;
+    final newTitle = takeTerminalTitle(id: id);
+    if (newTitle != null) title.value = newTitle;
   }
 
   /// The settings the terminals use: the saved ones, or a zoomed copy.
@@ -125,6 +149,7 @@ class _TerminalTabsState extends State<TerminalTabs>
       final id = addTerminal(rows: 24, cols: 80);
       if (id != 0) {
         _terminalIds.add(id);
+        _titles[id] = ValueNotifier('');
 
         _tabController?.dispose();
         _tabController = TabController(
@@ -151,6 +176,7 @@ class _TerminalTabsState extends State<TerminalTabs>
       // Drop terminal session in Rust
       removeTerminal(id: id);
       _terminalIds.remove(id);
+      _titles.remove(id)?.dispose();
 
       // If last tab is closed, exit the application cleanly
       if (_terminalIds.isEmpty) {
@@ -221,7 +247,7 @@ class _TerminalTabsState extends State<TerminalTabs>
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         const SizedBox(width: 8),
-                        Text("Tab ${e.key + 1}"),
+                        _TabTitle(title: _titles[e.value]!),
                         IconButton(
                           iconSize: 16,
                           padding: EdgeInsets.zero,
@@ -282,6 +308,34 @@ class _TerminalTabsState extends State<TerminalTabs>
               onClosed: () => _removeTab(entry.value),
             );
           }).toList(),
+        ),
+      ),
+    );
+  }
+}
+
+/// A tab's label: the title its shell or program set, or [_fallback].
+class _TabTitle extends StatelessWidget {
+  const _TabTitle({required this.title});
+
+  final ValueListenable<String> title;
+
+  static const String _fallback = 'Terminal';
+
+  /// Long titles end in an ellipsis so one tab cannot crowd out the others.
+  static const double _maxWidth = 180;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: _maxWidth),
+      child: ValueListenableBuilder<String>(
+        valueListenable: title,
+        builder: (context, title, _) => Text(
+          title.isEmpty ? _fallback : title,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.ellipsis,
         ),
       ),
     );

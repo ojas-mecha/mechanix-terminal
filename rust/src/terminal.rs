@@ -1,4 +1,4 @@
-use alacritty_terminal::event::VoidListener;
+use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::grid::{Dimensions, GridCell};
 use alacritty_terminal::index::{Column, Direction, Line, Point};
@@ -158,6 +158,60 @@ pub struct TerminalCell {
     pub bold: bool,
 }
 
+/// The title the shell or program set with OSC 0/2, read by the tab bar.
+#[derive(Default)]
+struct TitleState {
+    /// Empty when no title is set.
+    title: Mutex<String>,
+    /// Set when `title` changes; cleared when Flutter reads it.
+    changed: AtomicBool,
+}
+
+const MAX_TITLE_CHARS: usize = 256;
+
+impl TitleState {
+    fn set(&self, mut new_title: String) {
+        if let Some((cut, _)) = new_title.char_indices().nth(MAX_TITLE_CHARS) {
+            new_title.truncate(cut);
+        }
+        let mut title = self.title.lock();
+        if *title != new_title {
+            *title = new_title;
+            self.changed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The title if it changed since the previous call (empty when the program
+    /// cleared it), or `None` when it did not change.
+    fn take(&self) -> Option<String> {
+        if !self.changed.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        Some(self.title.lock().clone())
+    }
+}
+
+struct TermListener {
+    title: Arc<TitleState>,
+    writer: Arc<RwLock<Option<SyncWriter>>>,
+}
+
+impl EventListener for TermListener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => self.title.set(title),
+            Event::ResetTitle => self.title.set(String::new()),
+            Event::PtyWrite(text) => {
+                if let Some(writer) = self.writer.write().as_mut() {
+                    let _ = writer.0.write_all(text.as_bytes());
+                    let _ = writer.0.flush();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct SyncMasterPty(Box<dyn MasterPty + Send>);
 unsafe impl Sync for SyncMasterPty {}
 
@@ -168,7 +222,7 @@ struct SyncChild(Box<dyn portable_pty::Child + Send>);
 unsafe impl Sync for SyncChild {}
 
 pub struct FlutterTerminal {
-    term: Arc<RwLock<Term<VoidListener>>>,
+    term: Arc<RwLock<Term<TermListener>>>,
     master_pty: Arc<RwLock<Option<SyncMasterPty>>>,
     writer: Arc<RwLock<Option<SyncWriter>>>,
     child: Arc<RwLock<Option<SyncChild>>>,
@@ -178,6 +232,7 @@ pub struct FlutterTerminal {
     sent: Mutex<SentState>,
     output_count: Arc<AtomicU64>,
     search: Mutex<Option<SearchState>>,
+    title: Arc<TitleState>,
 }
 
 #[cfg(unix)]
@@ -296,7 +351,7 @@ fn resolve_color(color: ansi::Color) -> u32 {
     }
 }
 
-fn build_row(term: &Term<VoidListener>, y: usize, cols: usize) -> TerminalRow {
+fn build_row<T: EventListener>(term: &Term<T>, y: usize, cols: usize) -> TerminalRow {
     let grid = term.grid();
     let line_idx = Line(y as i32 - grid.display_offset() as i32);
 
@@ -379,8 +434,8 @@ fn build_row(term: &Term<VoidListener>, y: usize, cols: usize) -> TerminalRow {
 ///
 /// Damage over-reports: alacritty always damages the cursor cells, so the cursor rows are
 /// resent even when their text is unchanged. The commented-out hash filter drops those.
-fn build_update(
-    term: &mut Term<VoidListener>,
+fn build_update<T: EventListener>(
+    term: &mut Term<T>,
     sent: &mut SentState,
     force_full: bool,
     is_closed: bool,
@@ -469,7 +524,13 @@ impl FlutterTerminal {
             cols: cols as usize,
             rows: rows as usize,
         };
-        let term = Term::new(Config::default(), &dims, VoidListener);
+        let title = Arc::new(TitleState::default());
+        let writer_slot: Arc<RwLock<Option<SyncWriter>>> = Arc::new(RwLock::new(None));
+        let listener = TermListener {
+            title: Arc::clone(&title),
+            writer: Arc::clone(&writer_slot),
+        };
+        let term = Term::new(Config::default(), &dims, listener);
         let term = Arc::new(RwLock::new(term));
         let dirty = Arc::new(AtomicBool::new(true));
         let is_closed = Arc::new(AtomicBool::new(false));
@@ -487,7 +548,7 @@ impl FlutterTerminal {
         let child_pid = pair.master.process_group_leader();
 
         let reader = pair.master.try_clone_reader().ok()?;
-        let writer = pair.master.take_writer().ok()?;
+        *writer_slot.write() = Some(SyncWriter(pair.master.take_writer().ok()?));
         let term_clone = Arc::clone(&term);
         let dirty_clone = Arc::clone(&dirty);
         let is_closed_clone = Arc::clone(&is_closed);
@@ -522,7 +583,7 @@ impl FlutterTerminal {
         Some(Self {
             term,
             master_pty: Arc::new(RwLock::new(Some(SyncMasterPty(pair.master)))),
-            writer: Arc::new(RwLock::new(Some(SyncWriter(writer)))),
+            writer: writer_slot,
             child: Arc::new(RwLock::new(Some(SyncChild(child)))),
             dirty,
             is_closed,
@@ -530,6 +591,7 @@ impl FlutterTerminal {
             sent: Mutex::new(SentState::default()),
             output_count,
             search: Mutex::new(None),
+            title,
         })
     }
 
@@ -636,6 +698,17 @@ impl FlutterTerminal {
         build_update(&mut term, &mut sent, force_full, is_closed)
     }
 
+    /// Whether the title changed since [`Self::take_title`] last read it.
+    pub fn title_changed(&self) -> bool {
+        self.title.changed.load(Ordering::SeqCst)
+    }
+
+    /// The title if it changed since the previous call (empty when the program
+    /// cleared it), or `None` when it did not change.
+    pub fn take_title(&self) -> Option<String> {
+        self.title.take()
+    }
+
     pub fn scroll(&self, lines: i32) {
         let mut term = self.term.write();
         term.scroll_display(Scroll::Delta(lines));
@@ -685,6 +758,7 @@ impl FlutterTerminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
     /// A 10-row, 40-column terminal fed with [text] (lines separated by \r\n).
@@ -1042,5 +1116,149 @@ mod tests {
             "Line should contain combining acute accent, got: {:?}",
             first_line
         );
+    }
+
+    /// A terminal whose title events go to the returned [`TitleState`].
+    fn titled_term() -> (Term<TermListener>, Arc<TitleState>) {
+        let title = Arc::new(TitleState::default());
+        let term = Term::new(
+            Config::default(),
+            &SimpleDimensions { cols: 80, rows: 24 },
+            TermListener {
+                title: Arc::clone(&title),
+                writer: Arc::new(RwLock::new(None)),
+            },
+        );
+        (term, title)
+    }
+
+    /// Collects what the terminal writes back to the program.
+    struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CapturedWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A terminal whose replies are collected in the returned buffer.
+    fn replying_term() -> (Term<TermListener>, Arc<Mutex<Vec<u8>>>) {
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let writer = SyncWriter(Box::new(CapturedWriter(Arc::clone(&replies))));
+        let term = Term::new(
+            Config::default(),
+            &SimpleDimensions { cols: 80, rows: 24 },
+            TermListener {
+                title: Arc::new(TitleState::default()),
+                writer: Arc::new(RwLock::new(Some(writer))),
+            },
+        );
+        (term, replies)
+    }
+
+    #[test]
+    fn long_title_is_cut_to_256_characters() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        // Multi-byte characters, so a byte-based cut would split one.
+        let long = "é".repeat(1000);
+        parser.advance(&mut term, format!("\x1b]0;{long}\x07").as_bytes());
+
+        let kept = title.take().unwrap();
+        assert_eq!(kept.chars().count(), MAX_TITLE_CHARS);
+        assert!(kept.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn short_title_is_kept_whole() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        let exact = "x".repeat(MAX_TITLE_CHARS);
+        parser.advance(&mut term, format!("\x1b]0;{exact}\x07").as_bytes());
+        assert_eq!(title.take().as_deref(), Some(exact.as_str()));
+    }
+
+    #[test]
+    fn cursor_position_question_gets_an_answer() {
+        let (mut term, replies) = replying_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        // Move to row 3, column 5, then ask where the cursor is.
+        parser.advance(&mut term, b"\x1b[3;5H\x1b[6n");
+        assert_eq!(replies.lock().as_slice(), b"\x1b[3;5R");
+    }
+
+    #[test]
+    fn terminal_type_question_gets_an_answer() {
+        let (mut term, replies) = replying_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        parser.advance(&mut term, b"\x1b[c");
+        let reply = String::from_utf8(replies.lock().clone()).unwrap();
+        assert!(
+            reply.starts_with("\x1b[?") && reply.ends_with('c'),
+            "{reply:?}"
+        );
+    }
+
+    #[test]
+    fn question_before_the_pty_opens_is_dropped_safely() {
+        let (mut term, title) = titled_term(); // its writer slot is empty
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        parser.advance(&mut term, b"\x1b[6n\x1b]0;still works\x07");
+        assert_eq!(title.take().as_deref(), Some("still works"));
+    }
+
+    #[test]
+    fn title_is_set_by_osc_0_and_2() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        assert_eq!(title.take(), None);
+
+        parser.advance(&mut term, b"\x1b]0;ojas@mecha: ~\x07");
+        assert_eq!(title.take().as_deref(), Some("ojas@mecha: ~"));
+        assert_eq!(title.take(), None);
+
+        parser.advance(&mut term, b"\x1b]2;vim main.dart\x1b\\");
+        assert_eq!(title.take().as_deref(), Some("vim main.dart"));
+    }
+
+    #[test]
+    fn same_title_again_is_not_a_change() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        parser.advance(&mut term, b"\x1b]0;~/Work\x07");
+        assert!(title.take().is_some());
+
+        // Bash sets the title at every prompt.
+        parser.advance(&mut term, b"\x1b]0;~/Work\x07\x1b]0;~/Work\x07");
+        assert_eq!(title.take(), None);
+    }
+
+    #[test]
+    fn empty_title_clears_it() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        parser.advance(&mut term, b"\x1b]0;htop\x07");
+        assert!(title.take().is_some());
+
+        parser.advance(&mut term, b"\x1b]0;\x07");
+        assert_eq!(title.take().as_deref(), Some(""));
+    }
+
+    #[test]
+    fn saved_title_comes_back_after_a_program_restores_it() {
+        let (mut term, title) = titled_term();
+        let mut parser: ansi::Processor<NoopTimeout> = ansi::Processor::new();
+        parser.advance(&mut term, b"\x1b]0;~/Work\x07");
+        title.take();
+
+        // What vim sends: save the title, set its own, then restore on exit.
+        parser.advance(&mut term, b"\x1b[22;0t\x1b]2;vim notes.txt\x07");
+        assert_eq!(title.take().as_deref(), Some("vim notes.txt"));
+        parser.advance(&mut term, b"\x1b[23;0t");
+        assert_eq!(title.take().as_deref(), Some("~/Work"));
     }
 }

@@ -67,7 +67,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.11.1';
 
   @override
-  int get rustContentHash => 98720553;
+  int get rustContentHash => 2019465786;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -134,6 +134,8 @@ abstract class RustLibApi extends BaseApi {
   });
 
   void crateApiSimpleSetActiveTerminal({required int id});
+
+  String? crateApiSimpleTakeTerminalTitle({required int id});
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -634,6 +636,29 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiSimpleSetActiveTerminalConstMeta =>
       const TaskConstMeta(debugName: "set_active_terminal", argNames: ["id"]);
+
+  @override
+  String? crateApiSimpleTakeTerminalTitle({required int id}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(id, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 19)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_opt_String,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiSimpleTakeTerminalTitleConstMeta,
+        argValues: [id],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSimpleTakeTerminalTitleConstMeta =>
+      const TaskConstMeta(debugName: "take_terminal_title", argNames: ["id"]);
 
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {

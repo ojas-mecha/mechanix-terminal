@@ -33,6 +33,11 @@ TerminalUpdate? getTerminalUpdate({required int id, required bool forceFull}) =>
       forceFull: forceFull,
     );
 
+/// The tab title if it changed since the previous call: empty when the program
+/// cleared it, `None` when it did not change (or the terminal is gone).
+String? takeTerminalTitle({required int id}) =>
+    RustLib.instance.api.crateApiSimpleTakeTerminalTitle(id: id);
+
 bool isTerminalClosed({required int id}) =>
     RustLib.instance.api.crateApiSimpleIsTerminalClosed(id: id);
 
@@ -55,7 +60,7 @@ void sendKey({
   appSeq: appSeq,
 );
 
-/// Searches the screen and history for plain text and jumps to the newest match.
+/// Searches the screen and history for plain text and jumps to the first (oldest) match.
 SearchResult searchTerminal({required int id, required String query}) =>
     RustLib.instance.api.crateApiSimpleSearchTerminal(id: id, query: query);
 

@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
+import 'package:mechanix_terminal/features/screen/terminal_tabs_screen.dart';
 import 'package:mechanix_terminal/main.dart' as app;
 
 void main() {
@@ -13,7 +14,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Verify that the app has started and the TerminalTabs widget is present
-      expect(find.text('Tab 1'), findsOneWidget);
+      expect(find.byType(TerminalTabs), findsOneWidget);
     });
   });
 }

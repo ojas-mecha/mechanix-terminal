@@ -97,9 +97,10 @@ pub fn create_terminal_stream(sink: StreamSink<u32>) {
             let active = *active_id().read();
             for (&id, terminal) in lock.iter() {
                 let is_closed = terminal.is_closed.load(Ordering::SeqCst);
-                // Stream dirty updates only for the active tab; broadcast closure for all tabs.
+                // Stream dirty updates only for the active tab; broadcast closure and
+                // title changes for all tabs, so background tab titles stay current.
                 let is_dirty = terminal.dirty.load(Ordering::SeqCst);
-                if (id == active && is_dirty) || is_closed {
+                if (id == active && is_dirty) || is_closed || terminal.title_changed() {
                     let _ = sink.add(id);
                 }
             }
@@ -113,6 +114,14 @@ pub fn create_terminal_stream(sink: StreamSink<u32>) {
 pub fn get_terminal_update(id: u32, force_full: bool) -> Option<TerminalUpdate> {
     let lock = terminals().read();
     lock.get(&id).and_then(|t| t.get_update(force_full))
+}
+
+/// The tab title if it changed since the previous call: empty when the program
+/// cleared it, `None` when it did not change (or the terminal is gone).
+#[flutter_rust_bridge::frb(sync)]
+pub fn take_terminal_title(id: u32) -> Option<String> {
+    let lock = terminals().read();
+    lock.get(&id).and_then(|t| t.take_title())
 }
 
 #[flutter_rust_bridge::frb(sync)]
